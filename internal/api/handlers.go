@@ -1,0 +1,1 @@
+//takes req , checks them , calls store and replies

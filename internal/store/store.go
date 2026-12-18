@@ -1,3 +1,7 @@
+//only 1 person can access at a time
+//all sql queries live here
+//insert , fetch and claim/finish
+
 package store
 
 import (
@@ -41,6 +45,8 @@ func New(ctx context.Context, dsn string) (*Store, error) {
 		return nil, fmt.Errorf("ping db: %w", err)
 	}
 	return &Store{pool: pool}, nil
+	//      ↑     ↑
+	//  field name  local variable (the pool we just created)
 }
 
 // closes every pooled connection , when defer st.close()
@@ -55,6 +61,11 @@ const jobColumns = `id, type, payload, status, attempts, max_attempts,
 // pvt func here
 func scanJob(row pgx.Row) (job.Job, error) {
 	var j job.Job
+
+	//actually why we dont use j here
+	//since the references are passed here , scan goes to that address
+	//and puts the value here , by the time its done
+	//j is already filled with job.Job type
 	err := row.Scan(
 		&j.ID, &j.Type, &j.Payload, &j.Status, &j.Attempts, &j.MaxAttempts,
 		&j.RunAt, &j.LockedBy, &j.HeartbeatAt, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
@@ -75,6 +86,9 @@ func (s *Store) CreateJob(ctx context.Context, p CreateJobParams) (job.Job, erro
 	      VALUES ($1, $2::jsonb, $3)
 	      RETURNING ` + jobColumns
 
+	//used to return the job just created
+
+	//queryrow takes a ctx , query and job (p)
 	j, err := scanJob(s.pool.QueryRow(ctx, q, p.Type, string(p.Payload), p.MaxAttempts))
 	if err != nil {
 		return job.Job{}, fmt.Errorf("insert job: %w", err)
@@ -94,3 +108,6 @@ func (s *Store) GetJob(ctx context.Context, id int64) (job.Job, error) {
 	}
 	return j, nil
 }
+
+//everytime (s *store) this is a method reciever , every func
+//attaches to the actual store not copies

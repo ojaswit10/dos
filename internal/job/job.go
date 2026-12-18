@@ -1,3 +1,4 @@
+// shape of the job everyone agrees on
 package job
 
 import (
