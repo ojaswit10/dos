@@ -2,46 +2,51 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
+	"errors"
 	"log"
+	"net/http"
 	"os"
+	"time"
 
+	"github.com/ojaswit10/dos/internal/api"
 	"github.com/ojaswit10/dos/internal/store"
 )
 
 func main() {
-	ctx := context.Background()
-
+	// config from env vars, with local-dev fallbacks
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		dsn = "postgres://dos:dos@localhost:5433/dos?sslmode=disable"
 	}
+	addr := os.Getenv("ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
 
 	//main func uses context.background() since its empty
+	// here it's wrapped in a 5s timeout: connecting may take at most 5s
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	st, err := store.New(ctx, dsn)
+	cancel()
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("connect db: %v", err)
 	}
 	defer st.Close()
 
-	//createjob takes ctx and createjobparams type
-	//createjob returns j and err
-	j, err := st.CreateJob(ctx, store.CreateJobParams{
-		Type:        "email",
-		Payload:     json.RawMessage(`{"to":"a@b.com"}`),
-		MaxAttempts: 3,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	//here we know if the job was created
-	fmt.Println("created job", j.ID, "status:", j.Status)
+	// *store.Store fits api.JobStore — main is the only place that knows it's Postgres
+	h := api.NewHandler(st)
 
-	//this proves the job was created
-	got, err := st.GetJob(ctx, j.ID)
-	if err != nil {
-		log.Fatal(err)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           h.Routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
-	fmt.Println("fetched:", got.Type, string(got.Payload), got.Status)
+
+	log.Printf("DOS API listening on %s", addr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("server error: %v", err)
+	}
 }
