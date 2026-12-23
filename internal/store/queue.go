@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -64,8 +65,31 @@ func (s *Store) CompleteJob(ctx context.Context, id int64) error {
 	return nil
 }
 
-// FailJob marks a running job as dead and saves why it failed.
-// M7 will upgrade this: retry with backoff first, dead only after max_attempts.
+// RetryJob (M7) puts a failed job back in the queue, to run again after `delay`.
+// run_at uses the DATABASE clock (now()), so workers on machines with slightly
+// different clocks can't schedule retries in the past or far future.
+func (s *Store) RetryJob(ctx context.Context, id int64, errMsg string, delay time.Duration) error {
+	q := `UPDATE jobs
+	      SET status = 'queued',
+	          run_at = now() + ($3 * interval '1 millisecond'),
+	          locked_by = NULL,
+	          heartbeat_at = NULL,
+	          last_error = $2,
+	          updated_at = now()
+	      WHERE id = $1 AND status = 'running'`
+
+	tag, err := s.pool.Exec(ctx, q, id, errMsg, delay.Milliseconds())
+	if err != nil {
+		return fmt.Errorf("retry job %d: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("retry job %d: job is not running", id)
+	}
+	return nil
+}
+
+// FailJob marks a running job as dead (no more retries) and saves why it failed.
+// M7: the worker only calls this for permanent errors or when attempts run out.
 func (s *Store) FailJob(ctx context.Context, id int64, errMsg string) error {
 	q := `UPDATE jobs
 	      SET status = 'dead',

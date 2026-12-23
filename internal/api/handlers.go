@@ -6,18 +6,11 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"strconv" //string to number6
+	"strconv"
 
 	"github.com/ojaswit10/dos/internal/job"
 	"github.com/ojaswit10/dos/internal/store"
 )
-
-/*
-So basically jobStore interface when used those structs/objects
-must have createjob + getjob functionality
-like store.Store , a real worker who fits that description of store
-handler struct of type jobstore , has jobstore funcs
-*/
 
 // JobStore is what the API needs from storage — not how it's done.
 // *store.Store (Postgres) satisfies it automatically: Go checks the methods match.
@@ -32,8 +25,7 @@ type Handler struct {
 }
 
 func NewHandler(s JobStore) *Handler {
-	return &Handler{store: s} //make a hanlder and set its store field to s
-	//return its address
+	return &Handler{store: s}
 }
 
 // Routes maps "METHOD /path" to handler functions (Go 1.22+ router).
@@ -54,6 +46,8 @@ type createJobRequest struct {
 	Type        string          `json:"type"`
 	Payload     json.RawMessage `json:"payload"`
 	MaxAttempts int             `json:"max_attempts"`
+	// M6: optional per-job time limit
+	TimeoutSeconds int `json:"timeout_seconds"`
 }
 
 func (h *Handler) createJob(w http.ResponseWriter, r *http.Request) {
@@ -84,14 +78,23 @@ func (h *Handler) createJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "max_attempts must be between 1 and 10")
 		return
 	}
+	// M6: default 30s, max 1 hour
+	if req.TimeoutSeconds == 0 {
+		req.TimeoutSeconds = 30
+	}
+	if req.TimeoutSeconds < 1 || req.TimeoutSeconds > 3600 {
+		writeError(w, http.StatusBadRequest, "timeout_seconds must be between 1 and 3600")
+		return
+	}
 
 	//createjob takes ctx and createjobparams type
 	//createjob returns j and err
 	// r.Context() is cancelled if the client disconnects
 	j, err := h.store.CreateJob(r.Context(), store.CreateJobParams{
-		Type:        req.Type,
-		Payload:     req.Payload,
-		MaxAttempts: req.MaxAttempts,
+		Type:           req.Type,
+		Payload:        req.Payload,
+		MaxAttempts:    req.MaxAttempts,
+		TimeoutSeconds: req.TimeoutSeconds,
 	})
 	if err != nil {
 		log.Printf("create job: %v", err)                                     // real error for us

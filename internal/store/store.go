@@ -1,7 +1,3 @@
-//only 1 person can access at a time
-//all sql queries live here
-//insert , fetch and claim/finish
-
 package store
 
 import (
@@ -45,8 +41,6 @@ func New(ctx context.Context, dsn string) (*Store, error) {
 		return nil, fmt.Errorf("ping db: %w", err)
 	}
 	return &Store{pool: pool}, nil
-	//      ↑     ↑
-	//  field name  local variable (the pool we just created)
 }
 
 // closes every pooled connection , when defer st.close()
@@ -55,41 +49,35 @@ func (s *Store) Close() {
 	s.pool.Close()
 }
 
-const jobColumns = `id, type, payload, status, attempts, max_attempts,
+// M6: timeout_seconds added (order must match scanJob below)
+const jobColumns = `id, type, payload, status, attempts, max_attempts, timeout_seconds,
 	run_at, locked_by, heartbeat_at, last_error, created_at, updated_at`
 
 // pvt func here
 func scanJob(row pgx.Row) (job.Job, error) {
 	var j job.Job
-
-	//actually why we dont use j here
-	//since the references are passed here , scan goes to that address
-	//and puts the value here , by the time its done
-	//j is already filled with job.Job type
 	err := row.Scan(
-		&j.ID, &j.Type, &j.Payload, &j.Status, &j.Attempts, &j.MaxAttempts,
+		&j.ID, &j.Type, &j.Payload, &j.Status, &j.Attempts, &j.MaxAttempts, &j.TimeoutSeconds,
 		&j.RunAt, &j.LockedBy, &j.HeartbeatAt, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
 	)
 	return j, err
 }
 
 type CreateJobParams struct {
-	Type        string
-	Payload     json.RawMessage
-	MaxAttempts int
+	Type           string
+	Payload        json.RawMessage
+	MaxAttempts    int
+	TimeoutSeconds int // M6
 }
 
 //$1 2 and 3 are sent seperately to prevent sql injection
 
 func (s *Store) CreateJob(ctx context.Context, p CreateJobParams) (job.Job, error) {
-	q := `INSERT INTO jobs (type, payload, max_attempts)
-	      VALUES ($1, $2::jsonb, $3)
+	q := `INSERT INTO jobs (type, payload, max_attempts, timeout_seconds)
+	      VALUES ($1, $2::jsonb, $3, $4)
 	      RETURNING ` + jobColumns
 
-	//used to return the job just created
-
-	//queryrow takes a ctx , query and job (p)
-	j, err := scanJob(s.pool.QueryRow(ctx, q, p.Type, string(p.Payload), p.MaxAttempts))
+	j, err := scanJob(s.pool.QueryRow(ctx, q, p.Type, string(p.Payload), p.MaxAttempts, p.TimeoutSeconds))
 	if err != nil {
 		return job.Job{}, fmt.Errorf("insert job: %w", err)
 	}
@@ -108,6 +96,3 @@ func (s *Store) GetJob(ctx context.Context, id int64) (job.Job, error) {
 	}
 	return j, nil
 }
-
-//everytime (s *store) this is a method reciever , every func
-//attaches to the actual store not copies

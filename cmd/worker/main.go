@@ -45,11 +45,12 @@ func main() {
 	}
 	defer st.Close()
 
-	// *store.Store has ClaimJob/CompleteJob/FailJob, so it fits worker.JobStore
+	// *store.Store has ClaimJob/CompleteJob/RetryJob/FailJob, so it fits worker.JobStore
 	pool := worker.NewPool(st, workers, name)
 	pool.Register("sleep", worker.SleepHandler)
 	pool.Register("email", worker.EmailHandler)
 	pool.Register("fail", worker.FailHandler)
+	pool.Register("flaky", worker.FlakyHandler) // M7
 
 	log.Printf("DOS worker starting %d workers", workers)
 	pool.Run(ctx) // blocks until Ctrl+C and all workers have stopped

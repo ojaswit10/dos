@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"time"
 )
 
@@ -16,7 +17,8 @@ func SleepHandler(ctx context.Context, payload json.RawMessage) error {
 		MS int `json:"ms"`
 	}
 	if err := json.Unmarshal(payload, &p); err != nil {
-		return fmt.Errorf("bad payload: %w", err)
+		// M7: broken JSON will be broken on every retry too -> permanent
+		return Permanent(fmt.Errorf("bad payload: %w", err))
 	}
 	if p.MS <= 0 {
 		p.MS = 1000
@@ -31,18 +33,32 @@ func EmailHandler(ctx context.Context, payload json.RawMessage) error {
 		To string `json:"to"`
 	}
 	if err := json.Unmarshal(payload, &p); err != nil {
-		return fmt.Errorf("bad payload: %w", err)
+		return Permanent(fmt.Errorf("bad payload: %w", err))
 	}
 	if p.To == "" {
-		return errors.New("payload needs a \"to\" address")
+		// M7: no address now = no address on retry -> permanent
+		return Permanent(errors.New("payload needs a \"to\" address"))
 	}
 	log.Printf("pretending to send email to %s", p.To)
 	return wait(ctx, 300*time.Millisecond)
 }
 
-// FailHandler always fails — used to test the failure path (and retries in M7).
+// FailHandler always fails with a TEMPORARY error, so you can watch
+// it retry with backoff until max_attempts, then go dead.
 func FailHandler(ctx context.Context, payload json.RawMessage) error {
 	return errors.New("this job always fails")
+}
+
+// FlakyHandler (M7) fails about half the time, like a real service that
+// sometimes times out. Retries should eventually get most of these to "done".
+func FlakyHandler(ctx context.Context, payload json.RawMessage) error {
+	if err := wait(ctx, 200*time.Millisecond); err != nil {
+		return err
+	}
+	if rand.Float64() < 0.5 {
+		return errors.New("flaky service: temporary error")
+	}
+	return nil
 }
 
 // wait is a sleep that stops early if ctx is cancelled, returning ctx.Err().
