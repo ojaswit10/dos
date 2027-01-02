@@ -4,7 +4,7 @@ A distributed background job queue written in Go, backed by PostgreSQL.
 
 Clients submit jobs over HTTP. Independent worker processes claim them concurrently, run them with time limits, retry failures with exponential backoff and jitter, and move jobs that can never succeed to a dead state, without two workers ever running the same job.
 
-> **Status:** v1 in progress. The API, worker pool, timeouts, retries and crash recovery (heartbeat + reaper) work today. Graceful API shutdown, Docker images for the services, tests and benchmarks are next. See the [roadmap](#roadmap).
+> **Status:** v1 in progress. The API, worker pool, timeouts, retries, crash recovery (heartbeat + reaper) and graceful shutdown work today. Docker images for the services, tests and benchmarks are next. See the [roadmap](#roadmap).
 
 ---
 
@@ -65,6 +65,7 @@ stateDiagram-v2
 - **Permanent vs temporary errors**: unrecoverable failures (bad payload, unknown type) go straight to `dead` with no wasted retries.
 - **Crash recovery**: running jobs send heartbeats; a reaper requeues jobs whose worker disappeared.
 - **Graceful worker shutdown**: Ctrl+C / SIGTERM stops claiming new jobs and exits cleanly.
+- **Graceful API shutdown**: on Ctrl+C / SIGTERM the API refuses new connections, gives running requests up to 10 s to finish, then closes the database pool.
 - **Partial indexes** so the claim query stays fast however many finished jobs the table holds.
 
 **Next:** see the [roadmap](#roadmap).
@@ -346,7 +347,7 @@ Automated Go tests are on the roadmap.
 - [x] Per-job timeouts
 - [x] Retries with exponential backoff + jitter, permanent errors, dead-letter state
 - [x] Heartbeat + reaper (recover jobs from crashed workers)
-- [ ] Graceful API shutdown
+- [x] Graceful API shutdown
 - [ ] Dockerfiles + full Docker Compose setup
 - [ ] Automated tests
 
