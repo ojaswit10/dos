@@ -4,7 +4,7 @@ A distributed background job queue written in Go, backed by PostgreSQL.
 
 Clients submit jobs over HTTP. Independent worker processes claim them concurrently, run them with time limits, retry failures with exponential backoff and jitter, and move jobs that can never succeed to a dead state, without two workers ever running the same job.
 
-> **Status:** v1 in progress. The API, worker pool, timeouts and retries work today. Crash recovery (heartbeat + reaper), graceful API shutdown, Docker images for the services, tests and benchmarks are next. See the [roadmap](#roadmap).
+> **Status:** v1 in progress. The API, worker pool, timeouts, retries and crash recovery (heartbeat + reaper) work today. Graceful API shutdown, Docker images for the services, tests and benchmarks are next. See the [roadmap](#roadmap).
 
 ---
 
@@ -44,6 +44,7 @@ stateDiagram-v2
     running --> done: handler succeeds
     running --> queued: temporary failure, attempts left (run_at = now + backoff)
     running --> dead: permanent failure, or attempts exhausted
+    running --> queued: worker lost (no heartbeat), attempts left
     done --> [*]
     dead --> [*]
 ```
@@ -62,6 +63,7 @@ stateDiagram-v2
 - **Per-job timeouts** (`timeout_seconds`): a hung job can't hold a worker forever.
 - **Automatic retries** with exponential backoff and equal jitter, up to `max_attempts`.
 - **Permanent vs temporary errors**: unrecoverable failures (bad payload, unknown type) go straight to `dead` with no wasted retries.
+- **Crash recovery**: running jobs send heartbeats; a reaper requeues jobs whose worker disappeared.
 - **Graceful worker shutdown**: Ctrl+C / SIGTERM stops claiming new jobs and exits cleanly.
 - **Partial indexes** so the claim query stays fast however many finished jobs the table holds.
 
@@ -111,6 +113,12 @@ When an attempt fails with a temporary error and attempts remain, the job goes b
 ### Timeouts
 
 Each attempt runs under `context.WithTimeout`, derived from the worker's shutdown context. The handler is cancelled if it exceeds its `timeout_seconds` **or** if the worker is shutting down, and the two cases are told apart: a timeout counts as a retryable failure, a shutdown does not.
+
+### Crash recovery: heartbeat + reaper
+
+- While a handler runs, its worker updates the job's `heartbeat_at` every `HEARTBEAT_INTERVAL`.
+- Every worker process also runs a reaper. Each `REAPER_INTERVAL` it looks for `running` jobs with no heartbeat for `STALE_AFTER` and puts them back to `queued`, or `dead` if no attempts are left.
+- Completing, failing or retrying a job requires `locked_by` to match, so a worker that lost its job can't overwrite the new owner's result. Worker IDs include a random per-process suffix to keep them unique.
 
 ---
 
@@ -292,7 +300,10 @@ Pass `ctx` to any slow call (database, HTTP, LLM) so timeouts and shutdown can a
 | `DATABASE_URL` | API, worker | `postgres://dos:dos@localhost:5433/dos?sslmode=disable` |
 | `ADDR` | API | `:8080` |
 | `WORKERS` | worker | `4` |
-| `WORKER_NAME` | worker | `worker` (worker IDs become `worker-1`, `worker-2`, …) |
+| `WORKER_NAME` | worker | `worker` (worker IDs become `worker-<random>-1`, `worker-<random>-2`, …) |
+| `HEARTBEAT_INTERVAL` | worker | `5s` |
+| `REAPER_INTERVAL` | worker | `15s` |
+| `STALE_AFTER` | worker | `30s` (must be longer than `HEARTBEAT_INTERVAL`) |
 
 Tip: when running many workers, raise the connection pool to match, e.g. `...&pool_max_conns=25` in `DATABASE_URL`.
 
@@ -305,6 +316,7 @@ With the API and a worker running:
 ```powershell
 powershell -ExecutionPolicy Bypass -File testdata/test.ps1   # API + worker pool
 powershell -ExecutionPolicy Bypass -File testdata/m7.ps1     # timeouts + retries
+powershell -ExecutionPolicy Bypass -File testdata/crash.ps1  # crash recovery (asks you to kill the worker)
 ```
 
 `m7.ps1` creates a job that times out, a permanently failing job, an always-failing job and ten flaky jobs, then prints their final states. Expected: the timeout and always-fail jobs end `dead` after using all attempts, the permanent failure ends `dead` after one attempt, and the flaky jobs almost all end `done` after retries.
@@ -315,8 +327,8 @@ Automated Go tests are on the roadmap.
 
 ## Known limitations
 
-- **No crash recovery yet.** If a worker process dies mid-job, that job stays `running`. The heartbeat + reaper (next milestone) will requeue it.
-- **At-least-once delivery.** Once crash recovery exists, a job can run more than once; handlers should be idempotent.
+- **Crash recovery isn't instant.** With default settings a lost job is requeued roughly 30–45 s after its last heartbeat, and only while a worker process is running.
+- **At-least-once delivery.** After a crash or lost connection a job can run more than once; handlers should be idempotent.
 - **No authentication** on the API yet.
 - **Polling latency:** an idle worker checks for new jobs once per second.
 - **Finished jobs are never cleaned up**; a retention/archival job is planned.
@@ -333,7 +345,7 @@ Automated Go tests are on the roadmap.
 - [x] Pluggable job handlers
 - [x] Per-job timeouts
 - [x] Retries with exponential backoff + jitter, permanent errors, dead-letter state
-- [ ] Heartbeat + reaper (recover jobs from crashed workers)
+- [x] Heartbeat + reaper (recover jobs from crashed workers)
 - [ ] Graceful API shutdown
 - [ ] Dockerfiles + full Docker Compose setup
 - [ ] Automated tests

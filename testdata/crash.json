@@ -1,0 +1,1 @@
+{"type":"sleep","payload":{"ms":40000},"max_attempts":3,"timeout_seconds":120}

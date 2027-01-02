@@ -17,9 +17,12 @@ import (
 // JobStore is what the WORKER needs from storage (the API has its own, smaller one).
 type JobStore interface {
 	ClaimJob(ctx context.Context, workerID string) (job.Job, error)
-	CompleteJob(ctx context.Context, id int64) error
-	RetryJob(ctx context.Context, id int64, errMsg string, delay time.Duration) error // M7
-	FailJob(ctx context.Context, id int64, errMsg string) error
+	// M8: these three also take workerID, so only the job's current owner can write a result
+	CompleteJob(ctx context.Context, id int64, workerID string) error
+	RetryJob(ctx context.Context, id int64, workerID string, errMsg string, delay time.Duration) error // M7
+	FailJob(ctx context.Context, id int64, workerID string, errMsg string) error
+	Heartbeat(ctx context.Context, id int64, workerID string) error                 // M8
+	ReapStaleJobs(ctx context.Context, staleAfter time.Duration) ([]job.Job, error) // M8
 }
 
 // HandlerFunc is the code that actually does a job of one type.
@@ -32,6 +35,12 @@ type Pool struct {
 	workers      int
 	pollInterval time.Duration
 	name         string
+
+	// M8: defaults are set in NewPool; change them before calling Run.
+	// StaleAfter must be longer than HeartbeatInterval, or healthy jobs get reaped.
+	HeartbeatInterval time.Duration // how often a running job says "still alive"
+	ReaperInterval    time.Duration // how often we look for lost jobs
+	StaleAfter        time.Duration // no heartbeat for this long = worker is gone
 }
 
 func NewPool(s JobStore, workers int, name string) *Pool {
@@ -40,7 +49,13 @@ func NewPool(s JobStore, workers int, name string) *Pool {
 		handlers:     make(map[string]HandlerFunc),
 		workers:      workers,
 		pollInterval: time.Second,
-		name:         name,
+		// M8: random suffix, new on every start. Without it two processes would both
+		// have a "worker-1", and the locked_by check couldn't tell them apart.
+		name: fmt.Sprintf("%s-%08x", name, rand.Uint32()),
+
+		HeartbeatInterval: 5 * time.Second,  // M8
+		ReaperInterval:    15 * time.Second, // M8
+		StaleAfter:        30 * time.Second, // M8
 	}
 }
 
@@ -60,6 +75,13 @@ func (p *Pool) Run(ctx context.Context) {
 			p.loop(ctx, fmt.Sprintf("%s-%d", p.name, n))
 		}(i)
 	}
+
+	// M8: one reaper per process
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.reapLoop(ctx)
+	}()
 
 	wg.Wait()
 }
@@ -107,7 +129,9 @@ func (p *Pool) process(ctx context.Context, workerID string, j job.Job) {
 	// M6: this attempt gets its own deadline, on top of the shutdown signal
 	timeout := time.Duration(j.TimeoutSeconds) * time.Second
 	jobCtx, cancel := context.WithTimeout(ctx, timeout)
+	stopHeartbeat := p.startHeartbeat(workerID, j.ID, cancel) // M8
 	err := h(jobCtx, j.Payload)
+	stopHeartbeat() // M8
 	timedOut := errors.Is(jobCtx.Err(), context.DeadlineExceeded)
 	cancel()
 
@@ -127,11 +151,83 @@ func (p *Pool) process(ctx context.Context, workerID string, j job.Job) {
 	// fresh context: record the result even if the worker is shutting down
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := p.store.CompleteJob(dbCtx, j.ID); err != nil {
+	if err := p.store.CompleteJob(dbCtx, j.ID, workerID); err != nil {
 		log.Printf("[%s] could not mark job %d done: %v", workerID, j.ID, err)
 		return
 	}
 	log.Printf("[%s] job %d done in %v", workerID, j.ID, time.Since(start).Round(time.Millisecond))
+}
+
+// startHeartbeat (M8) updates the job's heartbeat in the background while its handler runs.
+// Call the returned stop function when the handler returns; it waits for the goroutine to end.
+// If the job was taken away from us, cancelJob stops the handler: its result can't be saved anyway.
+func (p *Pool) startHeartbeat(workerID string, jobID int64, cancelJob context.CancelFunc) (stop func()) {
+	// Not based on the shutdown ctx: a handler that is still finishing during
+	// shutdown must keep its heartbeat, or the reaper would take the job.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(p.HeartbeatInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			// one slow query must not block the heartbeats after it
+			dbCtx, cancelDB := context.WithTimeout(ctx, p.HeartbeatInterval)
+			err := p.store.Heartbeat(dbCtx, jobID, workerID)
+			cancelDB()
+
+			if ctx.Err() != nil {
+				return // handler just finished, any error is only from our cancel
+			}
+			if errors.Is(err, store.ErrLockLost) {
+				log.Printf("[%s] lost job %d, cancelling its handler", workerID, jobID)
+				cancelJob()
+				return
+			}
+			if err != nil {
+				log.Printf("[%s] heartbeat error: %v", workerID, err) // temporary: next tick tries again
+			}
+		}
+	}()
+
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// reapLoop (M8) looks for lost jobs right away (e.g. left over from a crash just
+// before this start), then every ReaperInterval, until ctx is cancelled.
+func (p *Pool) reapLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		p.reap(ctx)
+		sleep(ctx, p.ReaperInterval)
+	}
+}
+
+// reap (M8) does one pass and logs what happened to each lost job.
+func (p *Pool) reap(ctx context.Context) {
+	dbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	jobs, err := p.store.ReapStaleJobs(dbCtx, p.StaleAfter)
+	if err != nil {
+		if ctx.Err() == nil { // errors caused by shutdown are not interesting
+			log.Printf("[reaper] error: %v", err)
+		}
+		return
+	}
+	for _, j := range jobs {
+		log.Printf("[reaper] job %d lost its worker on attempt %d/%d -> %s", j.ID, j.Attempts, j.MaxAttempts, j.Status)
+	}
 }
 
 // handleFailure (M7) decides: retry later, or give up (dead).
@@ -143,7 +239,7 @@ func (p *Pool) handleFailure(workerID string, j job.Job, jobErr error) {
 
 	// give up if the error is permanent, or this was the last allowed attempt
 	if IsPermanent(jobErr) || j.Attempts >= j.MaxAttempts {
-		if err := p.store.FailJob(dbCtx, j.ID, msg); err != nil {
+		if err := p.store.FailJob(dbCtx, j.ID, workerID, msg); err != nil {
 			log.Printf("[%s] could not mark job %d dead: %v", workerID, j.ID, err)
 			return
 		}
@@ -152,7 +248,7 @@ func (p *Pool) handleFailure(workerID string, j job.Job, jobErr error) {
 	}
 
 	delay := backoff(j.Attempts)
-	if err := p.store.RetryJob(dbCtx, j.ID, msg, delay); err != nil {
+	if err := p.store.RetryJob(dbCtx, j.ID, workerID, msg, delay); err != nil {
 		log.Printf("[%s] could not schedule retry for job %d: %v", workerID, j.ID, err)
 		return
 	}
