@@ -1,0 +1,7 @@
+# allow-list: ignore everything, then add back only what the Dockerfile needs
+# (so .env, .git etc. can never end up in an image)
+*
+!go.mod
+!go.sum
+!cmd
+!internal

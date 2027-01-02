@@ -10,11 +10,46 @@ services:
       - "5433:5432"
     volumes:
       - dos-pgdata:/var/lib/postgresql/data
+      # M10: Postgres runs these files in name order, but ONLY when the volume is empty (first start)
+      - ./migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U dos -d dos"]
+      # M10: -h 127.0.0.1 because during first-start migrations Postgres only answers on its
+      # local socket; without it "healthy" would be reported before the jobs table exists
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U dos -d dos"]
       interval: 5s
       timeout: 3s
       retries: 5
+    restart: unless-stopped # M10
+
+  # M10
+  api:
+    build:
+      context: .
+      target: api
+    environment:
+      # inside the Compose network the host is the service name "db", on Postgres' own port
+      DATABASE_URL: postgres://dos:dos@db:5432/dos?sslmode=disable
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    stop_grace_period: 15s # longer than the API's own 10s shutdown limit
+    restart: unless-stopped
+
+  # M10: no container_name or ports, so it can be scaled: docker compose up -d --scale worker=3
+  worker:
+    build:
+      context: .
+      target: worker
+    environment:
+      DATABASE_URL: postgres://dos:dos@db:5432/dos?sslmode=disable
+      WORKERS: "4"
+    depends_on:
+      db:
+        condition: service_healthy
+    stop_grace_period: 15s
+    restart: unless-stopped
 
 volumes:
   dos-pgdata:

@@ -4,7 +4,7 @@ A distributed background job queue written in Go, backed by PostgreSQL.
 
 Clients submit jobs over HTTP. Independent worker processes claim them concurrently, run them with time limits, retry failures with exponential backoff and jitter, and move jobs that can never succeed to a dead state, without two workers ever running the same job.
 
-> **Status:** v1 in progress. The API, worker pool, timeouts, retries, crash recovery (heartbeat + reaper) and graceful shutdown work today. Docker images for the services, tests and benchmarks are next. See the [roadmap](#roadmap).
+> **Status:** v1 complete: API, worker pool, timeouts, retries, crash recovery (heartbeat + reaper), graceful shutdown, Docker setup and automated tests. Load testing and benchmarks are still to come. See the [roadmap](#roadmap).
 
 ---
 
@@ -159,49 +159,54 @@ dos/
 │   ├── 001_jobs.sql         # jobs table and partial indexes
 │   └── 002_timeouts.sql     # per-job timeout column
 ├── testdata/                # Sample requests and PowerShell test scripts
-└── docker-compose.yml       # PostgreSQL 17
+├── .github/workflows/ci.yml # Format check, vet, unit and integration tests
+├── Dockerfile               # Builds the api and worker images
+└── docker-compose.yml       # PostgreSQL 17, API and worker
 ```
 
 ---
 
 ## Getting started
 
-### Prerequisites
+### Run everything with Docker
 
-- Go 1.22+ (uses the 1.22 router patterns and `math/rand/v2`)
-- Docker (for PostgreSQL)
-
-### 1. Start PostgreSQL
+Only Docker is needed:
 
 ```bash
-docker compose up -d
-docker compose ps        # wait for "healthy"
+docker compose up -d --build
+docker compose ps                         # db should be "healthy", api and worker "running"
+docker compose logs -f worker             # watch jobs being processed
+docker compose up -d --scale worker=3     # optional: more worker processes
+docker compose down                       # stop (jobs are kept in the dos-pgdata volume)
 ```
 
-Postgres listens on `localhost:5433` (user / password / database: `dos`).
+The API is on `localhost:8080`, Postgres on `localhost:5433` (user / password / database: `dos`).
 
-### 2. Apply migrations
+Migrations run automatically the **first** time, when the database volume is empty. If your volume was created earlier, apply new files by hand (they are safe to run twice):
 
 ```bash
-docker compose exec -T db psql -U dos -d dos < migrations/001_jobs.sql
 docker compose exec -T db psql -U dos -d dos < migrations/002_timeouts.sql
 ```
 
 On Windows PowerShell:
 
 ```powershell
-Get-Content migrations/001_jobs.sql | docker compose exec -T db psql -U dos -d dos
 Get-Content migrations/002_timeouts.sql | docker compose exec -T db psql -U dos -d dos
 ```
 
-### 3. Run the API and a worker (two terminals)
+### Run the Go code directly (for development)
+
+Needs Go 1.27+. Start only the database in Docker, then the API and a worker in two terminals:
 
 ```bash
+docker compose up -d db
 go run ./cmd/api
 go run ./cmd/worker
 ```
 
-### 4. Submit a job
+If the Docker API is running too, stop it first (`docker compose stop api worker`): both use port 8080.
+
+### Submit a job
 
 ```bash
 curl -X POST localhost:8080/jobs \
@@ -312,6 +317,18 @@ Tip: when running many workers, raise the connection pool to match, e.g. `...&po
 
 ## Testing
 
+### Automated tests
+
+```bash
+go test ./...                                  # unit tests, no database needed
+docker compose up -d db
+go test -tags integration ./internal/store     # against real Postgres
+```
+
+Integration tests create a temporary schema per test and drop it afterwards, so existing jobs aren't touched. GitHub Actions ([ci.yml](.github/workflows/ci.yml)) runs formatting, vet, unit and integration tests on pull requests and pushes to `main`.
+
+### Manual scripts
+
 With the API and a worker running:
 
 ```powershell
@@ -321,8 +338,6 @@ powershell -ExecutionPolicy Bypass -File testdata/crash.ps1  # crash recovery (a
 ```
 
 `m7.ps1` creates a job that times out, a permanently failing job, an always-failing job and ten flaky jobs, then prints their final states. Expected: the timeout and always-fail jobs end `dead` after using all attempts, the permanent failure ends `dead` after one attempt, and the flaky jobs almost all end `done` after retries.
-
-Automated Go tests are on the roadmap.
 
 ---
 
@@ -348,13 +363,13 @@ Automated Go tests are on the roadmap.
 - [x] Retries with exponential backoff + jitter, permanent errors, dead-letter state
 - [x] Heartbeat + reaper (recover jobs from crashed workers)
 - [x] Graceful API shutdown
-- [ ] Dockerfiles + full Docker Compose setup
-- [ ] Automated tests
+- [x] Dockerfiles + full Docker Compose setup
+- [x] Automated tests (unit + integration, run in GitHub Actions)
 
 **v2**
 - [ ] Concert-ticket flash-sale demo (virtual queue, zero double bookings under contention)
 - [ ] Nginx in front of multiple API instances
-- [ ] CI/CD with GitHub Actions, deploying to AWS EC2
+- [ ] Automatic deployment to AWS EC2 from GitHub Actions
 - [ ] Delayed / scheduled jobs and priorities
 
 **v3**
